@@ -1,5 +1,3 @@
-"use server";
-
 import { revalidatePath } from "next/cache";
 
 import User from "../database/models/user.model";
@@ -39,9 +37,14 @@ export async function updateUser(clerkId: string, user: UpdateUserParams) {
   try {
     await connectToDatabase();
 
-    const updatedUser = await User.findOneAndUpdate({ clerkId }, user, {
-      new: true,
-    });
+    // Only allow profile fields, never creditBalance etc.
+    const { firstName, lastName, username, photo } = user;
+
+    const updatedUser = await User.findOneAndUpdate(
+      { clerkId },
+      { firstName, lastName, username, photo },
+      { new: true }
+    );
 
     if (!updatedUser) throw new Error("User update failed");
 

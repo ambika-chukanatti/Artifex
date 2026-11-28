@@ -1,20 +1,31 @@
 "use server";
 
 import { auth } from "@clerk/nextjs/server";
+import { z } from "zod";
 import User from "../database/models/user.model";
 import { connectToDatabase } from "../database/mongoose";
 import { calculateIncrements } from "../utils";
 import { getCreditFee, urlPath } from "@/constants";
 
-const STABILITY_API_KEY = "sk-ubDlsrKhcm2R6AoDW2iQFihdxk53N9kuqbyhMVaqyhLfmeYc";
+const STABILITY_API_KEY = process.env.STABILITY_API_KEY;
 
-type GenerateParams = {
-  type: string;
-  prompt: string;
-  selectPrompt: string;
-  originalImage: { imageUrl: string; width: number; height: number };
-  aspectRatio: string;
-};
+// Keep total under the page's maxDuration (60s) so the refund code can still run
+const STABILITY_TIMEOUT_MS = 45_000;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 10_000;
+
+const GenerateSchema = z.object({
+  type: z.string(),
+  prompt: z.string().trim().max(500),
+  selectPrompt: z.string().trim().max(100),
+  originalImage: z.object({
+    imageUrl: z.string(),
+    width: z.number(),
+    height: z.number(),
+  }),
+  aspectRatio: z.string().max(20),
+});
+
+type GenerateParams = z.infer<typeof GenerateSchema>;
 
 type GenerateResult =
   | { ok: true; imageUrl: string; creditBalance: number }
@@ -25,13 +36,22 @@ type GenerateResult =
       creditBalance?: number;
     };
 
+// Only allow images that live in OUR Cloudinary account.
+// Without this, a user could make our server fetch any URL they like.
+function isAllowedImageUrl(url: string) {
+  const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
+  return !!cloudName && url.startsWith(`https://res.cloudinary.com/${cloudName}/`);
+}
+
 // Cloudinary converts on the fly when "f_png" is added to the URL.
 async function fetchAsPng(imageUrl: string) {
   const pngUrl = imageUrl.includes("/upload/")
     ? imageUrl.replace("/upload/", "/upload/f_png/")
     : imageUrl;
 
-  const res = await fetch(pngUrl);
+  const res = await fetch(pngUrl, {
+    signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+  });
   if (!res.ok) throw new Error(`Could not load original image (${res.status})`);
 
   const buffer = await res.arrayBuffer();
@@ -54,7 +74,7 @@ async function buildEditForm(type: string, p: GenerateParams) {
   } else if (type === "outpaint") {
     const d = calculateIncrements({
       currentWidth: p.originalImage.width,
-      currentHeight: p.originalImage.width, 
+      currentHeight: p.originalImage.height, // was .width (bug)
       targetAspectRatio: p.aspectRatio,
     });
     formData.append("left", d.left.toString());
@@ -74,24 +94,39 @@ async function buildEditForm(type: string, p: GenerateParams) {
   return formData;
 }
 
-export async function generateImage(params: GenerateParams): Promise<GenerateResult> {
-  // 1. Identify the user from the Clerk session, never from the browser
+export async function generateImage(params: unknown): Promise<GenerateResult> {
   const { userId: clerkId } = await auth();
   if (!clerkId) {
     return { ok: false, code: "UNAUTHORIZED", error: "Please sign in again." };
   }
 
-  const { type } = params;
+  if (!STABILITY_API_KEY) {
+    console.error("STABILITY_API_KEY is not set");
+    return { ok: false, code: "FAILED", error: "Server is not configured." };
+  }
+
+  // 1. Validate input BEFORE charging anything
+  const parsed = GenerateSchema.safeParse(params);
+  if (!parsed.success) {
+    return { ok: false, code: "FAILED", error: "Invalid input." };
+  }
+  const p = parsed.data;
+  const { type } = p;
+
   if (!(type in urlPath)) {
     return { ok: false, code: "FAILED", error: "Unknown action type." };
   }
 
-  // The fee is decided on the server, so the browser can't change it
+  if (type !== "create" && !isAllowedImageUrl(p.originalImage.imageUrl)) {
+    return { ok: false, code: "FAILED", error: "Invalid image." };
+  }
+
   const fee = getCreditFee(type);
 
   await connectToDatabase();
 
   // 2. Deduct first. The condition makes it atomic: it only succeeds
+  //    if the user still has enough credits.
   const charged = await User.findOneAndUpdate(
     { clerkId, creditBalance: { $gte: fee } },
     { $inc: { creditBalance: -fee } },
@@ -124,11 +159,12 @@ export async function generateImage(params: GenerateParams): Promise<GenerateRes
             Authorization: `Bearer ${STABILITY_API_KEY}`,
           },
           body: JSON.stringify({
-            text_prompts: [{ text: params.prompt }],
+            text_prompts: [{ text: p.prompt }],
             width: 1024,
             height: 1024,
-            style_preset: params.selectPrompt,
+            style_preset: p.selectPrompt,
           }),
+          signal: AbortSignal.timeout(STABILITY_TIMEOUT_MS),
         }
       );
 
@@ -140,7 +176,7 @@ export async function generateImage(params: GenerateParams): Promise<GenerateRes
         console.error("Stability create failed:", res.status, await res.text());
       }
     } else {
-      const body = await buildEditForm(type, params);
+      const body = await buildEditForm(type, p);
       const res = await fetch(
         `https://api.stability.ai/v2beta/stable-image/edit/${urlPath[type as keyof typeof urlPath]}`,
         {
@@ -150,6 +186,7 @@ export async function generateImage(params: GenerateParams): Promise<GenerateRes
             Authorization: `Bearer ${STABILITY_API_KEY}`,
           },
           body,
+          signal: AbortSignal.timeout(STABILITY_TIMEOUT_MS),
         }
       );
 
@@ -163,6 +200,9 @@ export async function generateImage(params: GenerateParams): Promise<GenerateRes
     }
   } catch (err) {
     console.error("Stability request threw:", err);
+    if (err instanceof Error && err.name === "TimeoutError") {
+      errorMessage = "The AI took too long to respond.";
+    }
   }
 
   // 4. Success: return the image and the new balance

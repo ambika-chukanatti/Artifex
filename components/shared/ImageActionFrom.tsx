@@ -9,9 +9,13 @@ import ImageActionSubmit from "./ImageActionSubmit"
 import Sidebar from "./Sidebar"
 
 import { imageActions, defaultValues, getCreditFee } from "@/constants"
-import { addImage } from "@/lib/actions/image.actions"
+import { addImage, updateImage } from "@/lib/actions/image.actions"
 import { generateImage } from "@/lib/actions/stability.actions"
 import { useToast } from "@/hooks/use-toast"
+
+// Cloudinary URL -> public id, so the uploader can show the existing original image
+const getPublicId = (url?: string) =>
+  url?.match(/\/upload\/(?:v\d+\/)?(.+?)(?:\.[a-zA-Z0-9]+)?$/)?.[1] ?? ""
 
 const ImageActionForm = ({
   action,
@@ -21,6 +25,7 @@ const ImageActionForm = ({
   creditBalance,
 }: ImageActionFormProps) => {
   const imageAction = imageActions[type]
+  const imageId = data?._id as string | undefined // keep the id before `data` is rebuilt below
   const router = useRouter()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isTransforming, setIsTransforming] = useState(false)
@@ -34,7 +39,7 @@ const ImageActionForm = ({
       title: data.title,
       prompt: data?.prompt,
       selectPrompt: data?.selectPrompt,
-      publicId: "",
+      publicId: getPublicId(data.originalImage?.imageUrl),
       originalImage: {
         imageUrl: data.originalImage?.imageUrl,
         width: data.originalImage?.width,
@@ -61,7 +66,16 @@ const ImageActionForm = ({
     fieldName: string
     value: string
   }) => {
-    setNewTransformation((prev: any) => ({ ...prev, [fieldName]: value }))
+    setNewTransformation((prev: any) => {
+      if (fieldName === "aspectRatio") {
+        return {
+          ...prev,
+          aspectRatio: value,
+          transformedImage: { ...prev.transformedImage, aspectRatio: value },
+        }
+      }
+      return { ...prev, [fieldName]: value }
+    })
   }
 
   function redirectToCredits(message: string) {
@@ -130,6 +144,26 @@ const ImageActionForm = ({
   }
 
   async function onSaveHandler() {
+    if (!newTransformation.title?.trim()) {
+      toast({
+        title: "Add a title",
+        description: "Please give your image a title before saving.",
+        duration: 3000,
+        className: "toast-error",
+      })
+      return
+    }
+
+    if (!newTransformation.transformedImage?.imageUrl) {
+      toast({
+        title: "Nothing to save",
+        description: "Generate an image first.",
+        duration: 3000,
+        className: "toast-error",
+      })
+      return
+    }
+
     setIsSubmitting(true)
     try {
       const body = {
@@ -141,10 +175,15 @@ const ImageActionForm = ({
         transformedImage: newTransformation.transformedImage,
       }
 
-      const savedImage = await addImage({ image: body, userId })
+      const isUpdate = action === "Update" && !!imageId
 
-      if (savedImage) {
-        router.push("/profile")
+      const saved = isUpdate
+        ? await updateImage({ imageId: imageId!, image: body })
+        : await addImage({ image: body, userId })
+
+      if (saved) {
+        router.push(isUpdate ? `/image/${imageId}` : "/profile")
+        router.refresh()
       } else {
         toast({
           title: "Save failed",

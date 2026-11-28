@@ -18,6 +18,9 @@ export async function checkoutCredits({ plan }: { plan: string }) {
   const buyer = await User.findOne({ clerkId });
   if (!buyer) throw new Error("User not found");
 
+  const baseUrl = process.env.NEXT_PUBLIC_SERVER_URL;
+  if (!baseUrl) throw new Error("Missing NEXT_PUBLIC_SERVER_URL");
+
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
   const session = await stripe.checkout.sessions.create({
@@ -39,8 +42,8 @@ export async function checkoutCredits({ plan }: { plan: string }) {
       buyerId: buyer._id.toString(),
     },
     mode: "payment",
-    success_url: `https://artifex-gamma.vercel.app/profile`,
-    cancel_url: `https://artifex-gamma.vercel.app/credits`,
+    success_url: `${baseUrl}/credits?success=true`,
+    cancel_url: `${baseUrl}/credits?canceled=true`,
   });
 
   redirect(session.url!);

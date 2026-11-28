@@ -1,8 +1,5 @@
 "use client"
 
-import { useEffect, useRef } from "react"
-import { useRouter } from "next/navigation"
-
 const ImageActionSubmit = ({
   handleSubmit,
   isTransforming,
@@ -14,16 +11,6 @@ const ImageActionSubmit = ({
   isSubmitting: boolean
   handleSave: () => void
 }) => {
-  const router = useRouter()
-  const wasSaving = useRef(false)
-
-  useEffect(() => {
-    if (wasSaving.current && !isSubmitting) {
-      router.push("/")
-    }
-    wasSaving.current = isSubmitting
-  }, [isSubmitting, router])
-
   return (
     <div className="image-action-submit">
 

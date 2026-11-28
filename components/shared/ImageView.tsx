@@ -11,16 +11,18 @@ const ImageView = ({ image, userId }: {image: UpdatedImageParams, userId: string
         download(image.transformedImage.imageUrl, "image")
     }
 
+    const handleEdit = () => {
+        router.push(`/image/${image._id}/update`)
+    }
+
     const handleDelete = async() => {
         try {
             await deleteImage(image._id)
+            router.push("/profile")
+            router.refresh()
         } catch(err) {
             console.log(err)
         }
-    }
-
-    const handleEdit = () => {
-        router.push(`/image/${image._id}/update`)
     }
 
     return (
